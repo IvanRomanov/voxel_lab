@@ -2,60 +2,55 @@ use crate::logger::log;
 use crate::world::{Chunk, VoxelWorld};
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{self, 
-    BufReader, 
-    // BufWriter, 
-    Read,
-    // Write
-};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::time::Instant;
 
 const MAGIC: &[u8; 4] = b"VXL2";
 
 pub fn save_world(path: &str, world: &VoxelWorld) -> io::Result<()> {
-    // let start = Instant::now();
-    // let file = File::create(path)?;
-    // let mut writer = BufWriter::new(file);
+    let start = Instant::now();
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
 
-    // let active_chunks: Vec<(u16, u16, u16, &Chunk)> = world
-    //     .grid
-    //     .iter()
-    //     .enumerate()
-    //     .filter_map(|(idx, &slot)| {
-    //         if slot == 0 {
-    //             return None;
-    //         }
-    //         let cx = (idx % world.chunks_x) as u16;
-    //         let rem = idx / world.chunks_x;
-    //         let cz = (rem % world.chunks_z) as u16;
-    //         let cy = (rem / world.chunks_z) as u16;
-    //         Some((cx, cy, cz, &world.chunks[(slot - 1) as usize]))
-    //     })
-    //     .collect();
+    let active_chunks: Vec<(u16, u16, u16, &Chunk)> = world
+        .grid
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &slot)| {
+            if slot == 0 {
+                return None;
+            }
+            let cx = (idx % world.chunks_x) as u16;
+            let rem = idx / world.chunks_x;
+            let cz = (rem % world.chunks_z) as u16;
+            let cy = (rem / world.chunks_z) as u16;
+            Some((cx, cy, cz, &world.chunks[(slot - 1) as usize]))
+        })
+        .collect();
 
-    // writer.write_all(MAGIC)?;
-    // writer.write_all(&(world.size_x as u32).to_le_bytes())?;
-    // writer.write_all(&(world.size_y as u32).to_le_bytes())?;
-    // writer.write_all(&(world.size_z as u32).to_le_bytes())?;
-    // writer.write_all(&(active_chunks.len() as u32).to_le_bytes())?;
+    writer.write_all(MAGIC)?;
+    writer.write_all(&(world.size_x as u32).to_le_bytes())?;
+    writer.write_all(&(world.size_y as u32).to_le_bytes())?;
+    writer.write_all(&(world.size_z as u32).to_le_bytes())?;
+    writer.write_all(&(active_chunks.len() as u32).to_le_bytes())?;
 
-    // for (cx, cy, cz, chunk) in &active_chunks {
-    //     writer.write_all(&cx.to_le_bytes())?;
-    //     writer.write_all(&cy.to_le_bytes())?;
-    //     writer.write_all(&cz.to_le_bytes())?;
-    //     writer.write_all(&chunk.lod0)?;
-    // }
+    for (cx, cy, cz, chunk) in &active_chunks {
+        writer.write_all(&cx.to_le_bytes())?;
+        writer.write_all(&cy.to_le_bytes())?;
+        writer.write_all(&cz.to_le_bytes())?;
+        writer.write_all(&chunk.lod0)?;
+    }
 
-    // writer.flush()?;
+    writer.flush()?;
 
-    // let size_mb = (20 + active_chunks.len() * 4102) as f32 / (1024.0 * 1024.0);
-    // log(&format!(
-    //     "Мир сохранен в '{}' за {:.2?} ({} чанков, {:.2} МБ)",
-    //     path,
-    //     start.elapsed(),
-    //     active_chunks.len(),
-    //     size_mb
-    // ));
+    let size_mb = (20 + active_chunks.len() * 4102) as f32 / (1024.0 * 1024.0);
+    log(&format!(
+        "Мир сохранен в '{}' за {:.2?} ({} чанков, {:.2} МБ)",
+        path,
+        start.elapsed(),
+        active_chunks.len(),
+        size_mb
+    ));
     Ok(())
 }
 
