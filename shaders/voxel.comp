@@ -1,0 +1,391 @@
+#version 450
+
+const float VOXEL_SCALE = 0.01;
+const float CHUNK_WORLD_SIZE = 0.16;
+const uint CHUNK_STRIDE = 1168u;
+const uint LIGHT_MAT = 4u;
+const uint WATER_MAT = 5u;
+const uint GLASS_MAT = 8u;
+
+layout(push_constant) uniform PushConstants {
+  vec4 cam_pos;
+  vec4 cam_forward;
+  vec4 cam_right;
+  vec4 cam_up;
+  ivec4 world_dims;
+  int flashlight_enabled;
+  float flashlight_intensity;
+  float flashlight_angle;
+  float flashlight_range;
+} pc;
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba8, set = 0, binding = 0) uniform writeonly image2D out_image;
+
+layout(std430, set = 0, binding = 1) readonly buffer GridBuffer {
+  uint grid[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer ChunkBuffer {
+  uint chunks_data[];
+};
+
+struct GpuLight {
+  vec4 pos_type;         // xyz = position, w = as_float(type) или type
+  vec4 color_intensity;  // rgb = color, a = intensity
+  vec4 params;           // x = range, y = phase, zw = reserve
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer LightBuffer {
+  uint light_count;
+  uint _pad0;
+  uint _pad1;
+  uint _pad2;
+  GpuLight lights[64];
+} light_buf;
+
+uint get_voxel_from_chunk(uint chunk_idx, uint lod, ivec3 p) {
+  uint base = chunk_idx * CHUNK_STRIDE;
+  uint local_idx;
+  if (lod == 0u) {
+    local_idx = uint(p.x + (p.z << 4) + (p.y << 8));
+  } else if (lod == 1u) {
+    base += 1024u;
+    local_idx = uint(p.x + (p.z << 3) + (p.y << 6));
+  } else {
+    base += 1152u;
+    local_idx = uint(p.x + (p.z << 2) + (p.y << 4));
+  }
+  uint word = chunks_data[base + (local_idx >> 2u)];
+  uint shift = (local_idx & 3u) << 3u;
+  return (word >> shift) & 0xFFu;
+}
+
+vec3 material_color(uint mat) {
+  switch (mat) {
+  case 1u:  return vec3(0.28, 0.62, 0.28);
+  case 2u:  return vec3(0.55, 0.58, 0.62);
+  case 3u:  return vec3(0.58, 0.36, 0.20);
+  case 4u:  return vec3(1.00, 0.88, 0.35);
+  case 5u:  return vec3(0.12, 0.42, 0.72);
+  case 6u:  return vec3(0.86, 0.78, 0.52);
+  case 7u:  return vec3(0.32, 0.34, 0.38);
+  case 8u:  return vec3(0.65, 0.85, 0.95);
+  case 9u:  return vec3(0.75, 0.20, 0.18);
+  case 10u: return vec3(0.92, 0.92, 0.94);
+  case 11u: return vec3(0.45, 0.48, 0.52);
+  case 12u: return vec3(0.68, 0.62, 0.50);
+  case 13u: return vec3(0.18, 0.48, 0.20);
+  case 14u: return vec3(0.88, 0.35, 0.45);
+  case 15u: return vec3(0.95, 0.98, 1.00);
+  case 16u: return vec3(0.62, 0.60, 0.58);
+  case 17u: return vec3(0.68, 0.28, 0.22);
+  case 18u: return vec3(0.35, 0.20, 0.11);
+  case 19u: return vec3(0.25, 0.45, 0.18);
+  case 20u: return vec3(0.78, 0.68, 0.45);
+  default:  return vec3(1.0, 0.0, 1.0);
+  }
+}
+
+vec3 sky_color(vec3 dir) {
+  float sky_t = 0.5 * (dir.y + 1.0);
+  return mix(vec3(0.03, 0.05, 0.10), vec3(0.08, 0.14, 0.26), sky_t);
+}
+
+bool trace_chunk(uint chunk_idx, vec3 local_entry, vec3 dir, vec3 entry_normal,
+                 uint lod, bool solid_only, out uint out_mat,
+                 out vec3 out_normal, out float out_local_t) {
+  int dim = (lod == 0u) ? 16 : ((lod == 1u) ? 8 : 4);
+  float dim_f = float(dim);
+  vec3 pos = local_entry * dim_f;
+  ivec3 m = clamp(ivec3(floor(pos)), ivec3(0), ivec3(dim - 1));
+  ivec3 step_dir = ivec3(sign(dir));
+  if (step_dir.x == 0)  step_dir.x = 1;
+  if (step_dir.y == 0)  step_dir.y = 1;
+  if (step_dir.z == 0)  step_dir.z = 1;
+  vec3 inv_dir = 1.0 / max(abs(dir), vec3(1e-6)) * sign(dir);
+  vec3 delta = abs(inv_dir);
+  vec3 side;
+  side.x = (dir.x >= 0.0) ? (float(m.x) + 1.0 - pos.x) * delta.x
+                          : (pos.x - float(m.x)) * delta.x;
+  side.y = (dir.y >= 0.0) ? (float(m.y) + 1.0 - pos.y) * delta.y
+                          : (pos.y - float(m.y)) * delta.y;
+  side.z = (dir.z >= 0.0) ? (float(m.z) + 1.0 - pos.z) * delta.z
+                          : (pos.z - float(m.z)) * delta.z;
+  vec3 normal = entry_normal;
+  bool first_step = true;
+  for (int i = 0; i < 48; i++) {
+    if (any(lessThan(m, ivec3(0))) || any(greaterThanEqual(m, ivec3(dim)))) {break;}
+    uint mat = get_voxel_from_chunk(chunk_idx, lod, m);
+    bool hit = (mat > 0u) && (!solid_only || (mat != WATER_MAT && mat != GLASS_MAT));
+    if (hit) {
+      float local_dist = 0.0;
+      if (!first_step) {
+        if (normal.x != 0.0)        local_dist = (side.x - delta.x) / dim_f;
+        else if (normal.y != 0.0)   local_dist = (side.y - delta.y) / dim_f;
+        else                        local_dist = (side.z - delta.z) / dim_f;
+      }
+      out_mat = mat;
+      out_normal = normal;
+      out_local_t = max(local_dist, 0.0);
+      return true;
+    }
+    first_step = false;
+    if (side.x < side.y && side.x < side.z) {
+      side.x += delta.x;
+      m.x += step_dir.x;
+      normal = vec3(-float(step_dir.x), 0.0, 0.0);
+    } else if (side.y < side.z) {
+      side.y += delta.y;
+      m.y += step_dir.y;
+      normal = vec3(0.0, -float(step_dir.y), 0.0);
+    } else {
+      side.z += delta.z;
+      m.z += step_dir.z;
+      normal = vec3(0.0, 0.0, -float(step_dir.z));
+    }
+  }
+  return false;
+}
+
+bool trace_ray(vec3 origin_m, vec3 dir, bool solid_only, out uint out_mat, out vec3 out_normal, out float out_dist_m) {
+  vec3 origin = origin_m / CHUNK_WORLD_SIZE;
+  vec3 world_max = vec3(pc.world_dims.xyz);
+  vec3 safe_dir = vec3(abs(dir.x) < 1e-6 ? 1e-6 : dir.x, abs(dir.y) < 1e-6 ? 1e-6 : dir.y, abs(dir.z) < 1e-6 ? 1e-6 : dir.z);
+  vec3 inv_dir = 1.0 / safe_dir;
+  vec3 t1 = -origin * inv_dir;
+  vec3 t2 = (world_max - origin) * inv_dir;
+  vec3 tmin = min(t1, t2);
+  vec3 tmax = max(t1, t2);
+  float t_enter = max(max(tmin.x, max(tmin.y, tmin.z)), 0.0);
+  float t_exit = min(tmax.x, min(tmax.y, tmax.z));
+  if (t_enter >= t_exit) {return false;}
+  vec3 start_pos = origin + safe_dir * (t_enter + 0.0001);
+  ivec3 m = ivec3(floor(start_pos));
+  ivec3 step_dir = ivec3(sign(safe_dir));
+  vec3 delta = abs(inv_dir);
+  vec3 side;
+  side.x = (safe_dir.x >= 0.0) ? (float(m.x) + 1.0 - start_pos.x) * delta.x
+                               : (start_pos.x - float(m.x)) * delta.x;
+  side.y = (safe_dir.y >= 0.0) ? (float(m.y) + 1.0 - start_pos.y) * delta.y
+                               : (start_pos.y - float(m.y)) * delta.y;
+  side.z = (safe_dir.z >= 0.0) ? (float(m.z) + 1.0 - start_pos.z) * delta.z
+                               : (start_pos.z - float(m.z)) * delta.z;
+  vec3 normal;
+  if (tmin.x > tmin.y && tmin.x > tmin.z)   normal = vec3(-float(step_dir.x), 0.0, 0.0);
+  else if (tmin.y > tmin.z)                 normal = vec3(0.0, -float(step_dir.y), 0.0);
+  else                                      normal = vec3(0.0, 0.0, -float(step_dir.z));
+  float current_t = t_enter;
+  int max_steps = pc.world_dims.x + pc.world_dims.y + pc.world_dims.z;
+  for (int i = 0; i < max_steps; i++) {
+    if (any(lessThan(m, ivec3(0))) || any(greaterThanEqual(m, pc.world_dims.xyz))) {break;}
+    uint g_idx = uint(m.x + m.z * pc.world_dims.x + m.y * pc.world_dims.x * pc.world_dims.z);
+    uint slot = grid[g_idx];
+    if (slot > 0u) {
+      float dist_m = current_t * CHUNK_WORLD_SIZE;
+      uint lod = (dist_m < 4.0) ? 0u : ((dist_m < 10.0) ? 1u : 2u);
+      vec3 local_entry = (origin + safe_dir * (current_t + 0.0001)) - vec3(m);
+      uint hit_mat;
+      vec3 hit_norm;
+      float local_t;
+      if (trace_chunk(slot - 1u, local_entry, safe_dir, normal, lod, solid_only, hit_mat, hit_norm, local_t)) {
+        out_mat = hit_mat;
+        out_normal = hit_norm;
+        out_dist_m = (current_t + local_t) * CHUNK_WORLD_SIZE;
+        return true;
+      }
+    }
+    if (side.x < side.y && side.x < side.z) {
+      current_t = t_enter + side.x;
+      side.x += delta.x;
+      m.x += step_dir.x;
+      normal = vec3(-float(step_dir.x), 0.0, 0.0);
+    } else if (side.y < side.z) {
+      current_t = t_enter + side.y;
+      side.y += delta.y;
+      m.y += step_dir.y;
+      normal = vec3(0.0, -float(step_dir.y), 0.0);
+    } else {
+      current_t = t_enter + side.z;
+      side.z += delta.z;
+      m.z += step_dir.z;
+      normal = vec3(0.0, 0.0, -float(step_dir.z));
+    }
+  }
+  return false;
+}
+
+vec3 apply_lights(vec3 hit_point, vec3 normal, float time) {
+  vec3 total = vec3(0.0);
+  uint count = min(light_buf.light_count, 64u);
+
+  for (uint i = 0u; i < count; i++) {
+    GpuLight l = light_buf.lights[i];
+
+    vec3 position = l.pos_type.xyz;
+    uint type = uint(l.pos_type.w);
+    vec3 color = l.color_intensity.rgb;
+    float intensity = l.color_intensity.a;
+    float range = l.params.x;
+    float phase = l.params.y;
+
+    vec3 to_light = position - hit_point;
+    float dist = length(to_light);
+    float range_ok = step(dist, range) * step(0.001, dist);
+
+    vec3 dir = to_light / max(dist, 1e-5);
+    float ndotl = max(dot(normal, dir), 0.0);
+
+    float anim = 1.0;
+    float cone_factor = 1.0;
+
+    if (type == 1u) {
+      anim = 0.5 + 0.5 * sin(time * 3.5 + phase);
+      anim = anim * anim;
+    } else if (type == 2u) {
+      float angle = time * 0.7 + phase;
+      vec2 horiz_spot = normalize(vec2(cos(angle), sin(angle)));
+      vec2 horiz_from = normalize(vec2(-dir.x, -dir.z) + vec2(1e-6));
+      float align = abs(dot(horiz_spot, horiz_from));
+      float outer_cone = 0.92;
+      float inner_cone = 0.985;
+
+      if (align < outer_cone) {
+        if (dist < 1.5) {
+          float near_att = 1.0 - (dist / 1.5);
+          cone_factor = ndotl * near_att * near_att * 0.8;
+        } else {
+          cone_factor = 0.0;
+        }
+      } else {
+        float cf = clamp((align - outer_cone) / (inner_cone - outer_cone), 0.0, 1.0);
+        cone_factor = cf * cf * (3.0 - 2.0 * cf);
+      }
+    }
+
+    float att = 1.0 / (1.0 + 0.1 * dist + 0.05 * dist * dist);
+    float range_fade = max(1.0 - (dist / max(range, 1e-5)), 0.0);
+    range_fade = range_fade * range_fade;
+
+    total += color * intensity * att * ndotl * anim * cone_factor * range_fade * range_ok;
+  }
+  return total;
+}
+
+float calculate_flashlight(vec3 hit_pos, vec3 normal) {
+  if (pc.flashlight_enabled == 0) return 0.0;
+  vec3 to_point = hit_pos - pc.cam_pos.xyz;
+  float distance = length(to_point);
+  if (distance > pc.flashlight_range) return 0.0;
+  vec3 dir_to_point = to_point / distance;
+  float cos_angle = dot(pc.cam_forward.xyz, dir_to_point);
+  float angle = acos(cos_angle);
+  if (angle > pc.flashlight_angle) return 0.0;
+  float edge_falloff = 1.0 - smoothstep(pc.flashlight_angle * 0.7, pc.flashlight_angle, angle);
+  float attenuation = 1.0 / (1.0 + 0.1 * distance + 0.05 * distance * distance);
+  float diffuse = max(dot(normal, -dir_to_point), 0.0);
+  float light = pc.flashlight_intensity * attenuation * edge_falloff * (0.3 + 0.7 * diffuse);
+  return clamp(light, 0.0, 1.0);
+}
+
+vec3 shade_solid(vec3 origin, vec3 dir, uint mat, vec3 normal, float dist, float time) {
+    vec3 base_color = material_color(mat);
+    if (mat == 4u) return base_color;
+    
+    vec3 sun_dir = normalize(vec3(0.6, 1.0, 0.4));
+    float sun_light = max(dot(normal, sun_dir), 0.0);
+    vec3 hit_point = origin + dir * dist + normal * (VOXEL_SCALE * 0.25);
+    
+    if (sun_light > 0.0) {
+        uint h_mat;
+        vec3 h_norm;
+        float h_dist;
+        if (trace_ray(hit_point, sun_dir, true, h_mat, h_norm, h_dist)) {
+            if (h_mat != 4u) sun_light = 0.0;
+        }
+    }
+    
+    vec3 dynamic_lights = apply_lights(hit_point, normal, time);
+    float flash = calculate_flashlight(hit_point, normal);
+    
+    vec3 total_light = vec3(0.06, 0.08, 0.14) +
+                       vec3(0.65, 0.75, 1.00) * sun_light * 0.12 +
+                       dynamic_lights +
+                       vec3(1.0, 0.95, 0.85) * flash;
+    
+    return base_color * total_light;
+}
+
+vec3 shade_water(vec3 origin, vec3 dir, vec3 normal, float dist, float time) {
+  vec3 entry_point = origin + dir * dist;
+  float eta = 1.0 / 1.33;
+  float cos_i = clamp(dot(-dir, normal), 0.0, 1.0);
+  float k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+  vec3 refracted_dir = (k < 0.0) ? dir : normalize(dir * eta + normal * (eta * cos_i - sqrt(k)));
+  vec3 uw_origin = entry_point - normal * (VOXEL_SCALE * 0.5);
+  uint bed_mat;
+  vec3 bed_norm;
+  float bed_dist;
+  vec3 underwater_color;
+  float depth;
+  if (trace_ray(uw_origin, refracted_dir, true, bed_mat, bed_norm, bed_dist)) {
+    underwater_color = shade_solid(uw_origin, refracted_dir, bed_mat, bed_norm, bed_dist, time);
+    depth = bed_dist;
+  } else {
+    underwater_color = vec3(0.02, 0.08, 0.16);
+    depth = 2.0;
+  }
+  vec3 tint = vec3(0.05, 0.22, 0.38);
+  float transmittance = clamp(exp(-depth * 10.0), 0.15, 0.92);
+  vec3 refracted_color = mix(tint, underwater_color, transmittance);
+  float fresnel = clamp(0.04 + 0.96 * pow(1.0 - cos_i, 4.0), 0.05, 0.75);
+  vec3 reflection_color = sky_color(reflect(dir, normal));
+  vec3 sun_dir = normalize(vec3(0.6, 1.0, 0.4));
+  vec3 half_vec = normalize(sun_dir - dir);
+  float specular = pow(max(dot(normal, half_vec), 0.0), 64.0) * 0.15;
+  return mix(refracted_color, reflection_color, fresnel) + vec3(0.7, 0.8, 1.0) * specular;
+}
+
+vec3 shade_glass(vec3 origin, vec3 dir, vec3 normal, float dist, float time) {
+  vec3 entry_point = origin + dir * dist;
+  vec3 behind_origin = entry_point - normal * (VOXEL_SCALE * 0.5);
+  uint mat;
+  vec3 h_norm;
+  float h_dist;
+  vec3 behind_color = trace_ray(behind_origin, dir, true, mat, h_norm, h_dist)
+      ? shade_solid(behind_origin, dir, mat, h_norm, h_dist, time)
+      : sky_color(dir);
+  vec3 transmitted = mix(behind_color, vec3(0.65, 0.85, 0.95), 0.18);
+  float cos_i = clamp(dot(-dir, normal), 0.0, 1.0);
+  float fresnel = clamp(0.08 + 0.65 * pow(1.0 - cos_i, 3.0), 0.08, 0.65);
+  vec3 reflection = sky_color(reflect(dir, normal));
+  vec3 sun_dir = normalize(vec3(0.6, 1.0, 0.4));
+  vec3 half_vec = normalize(sun_dir - dir);
+  float specular = pow(max(dot(normal, half_vec), 0.0), 96.0) * 0.20;
+  return mix(transmitted, reflection, fresnel) + vec3(0.8, 0.85, 1.0) * specular;
+}
+
+void main() {
+  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 size = imageSize(out_image);
+  if (pixel.x >= size.x || pixel.y >= size.y) {return;}
+  float aspect = float(size.x) / float(size.y);
+  float u = ((float(pixel.x) / float(size.x)) * 2.0 - 1.0) * aspect;
+  float v = 1.0 - (float(pixel.y) / float(size.y)) * 2.0;
+  vec3 origin = pc.cam_pos.xyz;
+  float time = pc.cam_pos.w;
+  vec3 dir = normalize(pc.cam_forward.xyz + pc.cam_right.xyz * u * 0.7 + pc.cam_up.xyz * v * 0.7);
+  uint mat;
+  vec3 normal;
+  float dist;
+  vec3 color;
+  if (trace_ray(origin, dir, false, mat, normal, dist)) {
+    if (mat == WATER_MAT)       color = shade_water(origin, dir, normal, dist, time);
+    else if (mat == GLASS_MAT)  color = shade_glass(origin, dir, normal, dist, time);
+    else                        color = shade_solid(origin, dir, mat, normal, dist, time);
+  } else {
+    color = sky_color(dir);
+  }
+  imageStore(out_image, pixel, vec4(clamp(color, 0.0, 1.0), 1.0));
+}
